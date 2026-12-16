@@ -1,0 +1,20 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+*.exe
+
+# Local secrets & user data (never commit)
+.env
+.env.*
+*.key
+*.pem
+claimed.json
+config.json
+cookies.txt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
