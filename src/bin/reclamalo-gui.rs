@@ -429,6 +429,7 @@ impl ReclamaloApp {
         let ctx = self.ctx.clone();
         let notificar = self.config.notificaciones_activas;
         let abrir_epic = self.config.abrir_epic_en_navegador;
+        let abrir_epic_app = self.config.abrir_epic_en_app;
 
         self.rt.spawn(async move {
             let epic = EpicDetector::new(client.clone());
@@ -540,11 +541,16 @@ impl ReclamaloApp {
                         Store::Epic | Store::Gog => {
                             manuales_epic += 1;
                             notifier.notify_manual_action(&juego);
-                            if abrir_epic
-                                && (juego.url.starts_with("https://store.epicgames.com/")
-                                    || juego.url.starts_with("https://www.gog.com/"))
-                            {
-                                abrir_url_sin_consola(&juego.url);
+                            if abrir_epic {
+                                if juego.store == Store::Epic && abrir_epic_app {
+                                    if let Some(uri) = url_app_nativa(&juego) {
+                                        abrir_url_sin_consola(&uri);
+                                    }
+                                } else if juego.url.starts_with("https://store.epicgames.com/")
+                                    || juego.url.starts_with("https://www.gog.com/")
+                                {
+                                    abrir_url_sin_consola(&juego.url);
+                                }
                             }
                             let _ = storage.upsert_record(crear_registro(
                                 &juego,
@@ -994,7 +1000,12 @@ impl ReclamaloApp {
                         });
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.hyperlink_to("Abrir tienda", &juego.url);
+                            ui.hyperlink_to("Abrir web", &juego.url);
+                            if let Some(uri) = url_app_nativa(juego) {
+                                if ui.button("Abrir en app").clicked() {
+                                    abrir_url_sin_consola(&uri);
+                                }
+                            }
                             if ya_reclamado {
                                 etiqueta_sutil(ui, "Reclamado", STATUS_OK);
                             } else if ui
@@ -1273,7 +1284,11 @@ impl ReclamaloApp {
             );
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                ui.hyperlink_to("Abrir Epic Games", "https://store.epicgames.com/es-ES/free-games");
+                if ui.button("Abrir Epic (App)").clicked() {
+                    abrir_url_sin_consola("com.epicgames.launcher://store");
+                }
+                ui.add_space(10.0);
+                ui.hyperlink_to("Abrir Epic (Web)", "https://store.epicgames.com/es-ES/free-games");
                 ui.add_space(12.0);
                 ui.hyperlink_to("Iniciar sesión en Epic", "https://www.epicgames.com/id/login");
             });
@@ -1466,7 +1481,17 @@ impl ReclamaloApp {
             if ui
                 .checkbox(
                     &mut self.config.abrir_epic_en_navegador,
-                    "Abrir navegador automáticamente para Epic Games y GOG",
+                    "Abrir automáticamente al detectar juego en Epic Games y GOG",
+                )
+                .changed()
+            {
+                cambio_config = true;
+            }
+
+            if ui
+                .checkbox(
+                    &mut self.config.abrir_epic_en_app,
+                    "Para Epic Games, abrir la app de PC en lugar del navegador",
                 )
                 .changed()
             {
@@ -1763,6 +1788,26 @@ fn extraer_cookies_steam(raw: &str) -> Option<(String, String)> {
     match (sessionid, secure) {
         (Some(a), Some(b)) => Some((a, b)),
         _ => None,
+    }
+}
+
+fn url_app_nativa(juego: &FreeGame) -> Option<String> {
+    match juego.store {
+        Store::Epic => {
+            let path = juego
+                .url
+                .split("store.epicgames.com/")
+                .nth(1)
+                .map(|p| p.trim_start_matches('/'))
+                .filter(|p| !p.is_empty())
+                .unwrap_or("free-games");
+            Some(format!("com.epicgames.launcher://store/{path}"))
+        }
+        Store::Steam => Some(match juego.app_id.as_deref() {
+            Some(id) if !id.is_empty() => format!("steam://store/{id}"),
+            _ => "steam://open/main".to_string(),
+        }),
+        Store::Gog => None,
     }
 }
 
