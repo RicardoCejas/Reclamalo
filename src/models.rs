@@ -58,6 +58,8 @@ pub enum ClaimStatus {
     ManualActionRequired,
     /// Ya existía en la biblioteca del usuario.
     AlreadyOwned,
+    /// Ocultado por el usuario para no volver a mostrarse.
+    Ignored,
     /// El intento de reclamo falló y puede reintentarse.
     Failed,
 }
@@ -69,6 +71,7 @@ impl fmt::Display for ClaimStatus {
             ClaimStatus::Claimed => write!(f, "Reclamado"),
             ClaimStatus::ManualActionRequired => write!(f, "Requiere acción manual"),
             ClaimStatus::AlreadyOwned => write!(f, "Ya en biblioteca"),
+            ClaimStatus::Ignored => write!(f, "Oculto"),
             ClaimStatus::Failed => write!(f, "Fallido"),
         }
     }
@@ -84,6 +87,8 @@ pub struct FreeGame {
     pub url: String,
     pub app_id: Option<String>,
     pub sub_id: Option<String>,
+    #[serde(default)]
+    pub is_dlc: bool,
     pub original_price: Option<String>,
     pub ends_at: Option<DateTime<Utc>>,
     pub detected_at: DateTime<Utc>,
@@ -97,6 +102,8 @@ pub struct ClaimRecord {
     pub title: String,
     pub url: String,
     pub status: ClaimStatus,
+    #[serde(default)]
+    pub is_dlc: bool,
     pub updated_at: DateTime<Utc>,
     pub notes: Option<String>,
 }

@@ -32,6 +32,7 @@ pub struct AppConfig {
     pub radio_bordes: f32,
     pub diseno_compacto: bool,
     pub guia_steam_vista: bool,
+    pub ocultos: Vec<String>,
 }
 
 impl Default for AppConfig {
@@ -48,6 +49,7 @@ impl Default for AppConfig {
             radio_bordes: 8.0,
             diseno_compacto: false,
             guia_steam_vista: false,
+            ocultos: Vec::new(),
         }
     }
 }
@@ -101,7 +103,7 @@ impl Storage {
         self.history.records.values()
     }
 
-    /// Indica si el juego ya fue reclamado, marcado como propiedad o notificado para acción manual.
+    /// Indica si el juego ya fue reclamado, marcado como propiedad, ocultado o notificado.
     pub fn is_already_handled(&self, key: &str) -> bool {
         matches!(
             self.history.records.get(key).map(|r| r.status),
@@ -109,8 +111,15 @@ impl Storage {
                 ClaimStatus::Claimed
                     | ClaimStatus::AlreadyOwned
                     | ClaimStatus::ManualActionRequired
+                    | ClaimStatus::Ignored
             )
         )
+    }
+
+    /// Limpia todo el historial local y guarda el archivo vacío.
+    pub fn clear_history(&mut self) -> Result<()> {
+        self.history.records.clear();
+        self.save()
     }
 
     /// Inserta o actualiza un registro y persiste `claimed.json` de forma atómica.
@@ -276,6 +285,7 @@ mod tests {
                 title: "Test Game".to_string(),
                 url: "https://store.steampowered.com/app/12345".to_string(),
                 status: ClaimStatus::Claimed,
+                is_dlc: false,
                 updated_at: Utc::now(),
                 notes: None,
             })
@@ -305,6 +315,7 @@ mod tests {
                 title: "Retry Game".to_string(),
                 url: "https://store.steampowered.com/app/999".to_string(),
                 status: ClaimStatus::Failed,
+                is_dlc: false,
                 updated_at: Utc::now(),
                 notes: Some("timeout".to_string()),
             })

@@ -30,6 +30,7 @@ scraper = "0.21"
 eframe = "0.29"
 zeroize = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+tray-icon = "0.19"
 
 [build-dependencies]
 winresource = "0.1"

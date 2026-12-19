@@ -168,6 +168,7 @@ pub(crate) fn parse_epic_elements(payload: &EpicResponse, now: DateTime<Utc>) ->
             url,
             app_id: Some(el.id.clone()),
             sub_id: None,
+            is_dlc: false,
             original_price,
             ends_at: offer.end_date,
             detected_at: now,

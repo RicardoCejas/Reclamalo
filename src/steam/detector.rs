@@ -74,6 +74,7 @@ impl SteamDetector {
                     url: candidate.url,
                     app_id: None,
                     sub_id: Some(sub_id),
+                    is_dlc: false,
                     original_price: None,
                     ends_at: None,
                     detected_at: Utc::now(),
@@ -87,12 +88,6 @@ impl SteamDetector {
             return Ok(None);
         };
 
-        // Filtro estricto: excluir Free-to-Play permanentes, demos/videos y verificar descuento real del 100%.
-        if data.is_free {
-            debug!(app_id = %app_id, title = %data.name, "Descartado por ser Free-to-Play permanente");
-            return Ok(None);
-        }
-
         if let Some(kind) = data.app_type.as_deref() {
             if matches!(kind, "demo" | "advertising" | "video" | "series" | "episode") {
                 debug!(app_id = %app_id, kind = %kind, "Descartado por tipo no reclamable");
@@ -100,14 +95,32 @@ impl SteamDetector {
             }
         }
 
+        // Steam marca `is_free: true` en juegos de pago cuando tienen un paquete promocional gratuito
+        // temporal, y a veces deja `price_overview.final` con el precio original mientras pone
+        // `discount_percent: 100`, `final_formatted: "Free"` y un sub con `is_free_license: true`.
+        let has_free_promo_sub = data.package_groups.iter().flat_map(|g| &g.subs).any(|sub| {
+            sub.is_free_license && sub.price_in_cents_with_discount == Some(0)
+        });
+
         let Some(price) = data.price_overview.as_ref() else {
             return Ok(None);
         };
 
-        if price.discount_percent != 100 || price.final_price != 0 || price.initial <= 0 {
+        let is_free_final = price.final_price == 0
+            || has_free_promo_sub
+            || price
+                .final_formatted
+                .as_deref()
+                .is_some_and(|f| f.eq_ignore_ascii_case("free") || f.contains("0.00"));
+
+        let is_100_off_promo = price.discount_percent == 100 && price.initial > 0 && is_free_final;
+
+        if !is_100_off_promo {
             debug!(
                 app_id = %app_id,
+                is_free = data.is_free,
                 discount = price.discount_percent,
+                final_price = price.final_price,
                 "Descartado: no es 100% descuento Free-to-Keep"
             );
             return Ok(None);
@@ -130,6 +143,8 @@ impl SteamDetector {
             .clone()
             .filter(|s| !s.is_empty());
 
+        let is_dlc = data.app_type.as_deref() == Some("dlc");
+
         Ok(Some(FreeGame {
             id: format!("steam:{app_id}"),
             store: Store::Steam,
@@ -137,6 +152,7 @@ impl SteamDetector {
             url: format!("https://store.steampowered.com/app/{app_id}/"),
             app_id: Some(app_id),
             sub_id: Some(resolved_sub_id),
+            is_dlc,
             original_price,
             ends_at: None,
             detected_at: Utc::now(),
@@ -350,6 +366,7 @@ struct PriceOverview {
     final_price: i64,
     discount_percent: i32,
     initial_formatted: Option<String>,
+    final_formatted: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -412,5 +429,46 @@ mod tests {
             extract_sub_id_from_store_html(html_onclick).as_deref(),
             Some("555333")
         );
+    }
+
+    #[test]
+    fn accepts_limited_free_promo_even_when_steam_sets_is_free_and_nonzero_final() {
+        let json = r#"{
+            "5711280": {
+                "success": true,
+                "data": {
+                    "name": "Vampire Party",
+                    "type": "game",
+                    "is_free": true,
+                    "price_overview": {
+                        "initial": 199,
+                        "final": 199,
+                        "discount_percent": 100,
+                        "initial_formatted": "$1.99",
+                        "final_formatted": "Free"
+                    },
+                    "packages": [2031830, 1966182],
+                    "package_groups": [{
+                        "subs": [{
+                            "packageid": 2031830,
+                            "is_free_license": true,
+                            "price_in_cents_with_discount": 0
+                        }]
+                    }]
+                }
+            }
+        }"#;
+        let parsed: HashMap<String, AppDetailsEntry> =
+            serde_json::from_str(json).expect("valid appdetails");
+        let data = parsed.into_values().next().unwrap().data.unwrap();
+        let price = data.price_overview.as_ref().unwrap();
+        let has_free_promo_sub = data
+            .package_groups
+            .iter()
+            .flat_map(|g| &g.subs)
+            .any(|s| s.is_free_license && s.price_in_cents_with_discount == Some(0));
+        assert!(has_free_promo_sub);
+        assert_eq!(price.discount_percent, 100);
+        assert_eq!(extract_sub_id_from_appdetails(&data).as_deref(), Some("2031830"));
     }
 }

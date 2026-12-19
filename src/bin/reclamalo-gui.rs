@@ -4,6 +4,7 @@ use chrono::{DateTime, Local, Utc};
 use eframe::egui::{self, Color32, RichText, Rounding, Stroke, Vec2};
 use reclamalo::epic::detector::UpcomingEpicGame;
 use reclamalo::epic::EpicDetector;
+use reclamalo::error::LootRadarError;
 use reclamalo::gog::GogDetector;
 use reclamalo::models::{ClaimRecord, ClaimStatus, FreeGame, OwnedLibrary, SteamCredentials, Store};
 use reclamalo::notifier::Notifier;
@@ -12,15 +13,21 @@ use reclamalo::storage::{AppConfig, Storage};
 use reqwest::Client;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
+use tray_icon::{MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use zeroize::Zeroize;
 
 const USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const LOGO_BYTES: &[u8] = include_bytes!("../../assets/logo.png");
 const EMPTY_RADAR_BYTES: &[u8] = include_bytes!("../../assets/empty_radar.png");
+const ICON_STEAM_BYTES: &[u8] = include_bytes!("../../assets/icon_steam.png");
+const ICON_EPIC_BYTES: &[u8] = include_bytes!("../../assets/icon_epic.png");
+const ICON_GOG_BYTES: &[u8] = include_bytes!("../../assets/icon_gog.png");
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -173,6 +180,7 @@ enum EventoApp {
     },
     ResultadoLoginSteam(Result<String, String>),
     SesionSteamCerrada(Result<(), String>),
+    SteamSesionExpirada,
 }
 
 struct ReclamaloApp {
@@ -183,6 +191,9 @@ struct ReclamaloApp {
     rx: Receiver<EventoApp>,
     logo_textura: Option<egui::TextureHandle>,
     empty_radar_textura: Option<egui::TextureHandle>,
+    icon_steam: Option<egui::TextureHandle>,
+    icon_epic: Option<egui::TextureHandle>,
+    icon_gog: Option<egui::TextureHandle>,
 
     seccion_activa: Seccion,
     filtro_historial: FiltroHistorial,
@@ -209,6 +220,14 @@ struct ReclamaloApp {
     mostrar_guia_steam: bool,
     guia_recien_abierta: bool,
     guia_ventana_externa: bool,
+
+    // Bandeja del sistema (System Tray)
+    _tray_icon: Option<TrayIcon>,
+    tray_abrir_id: Option<MenuId>,
+    tray_salir_id: Option<MenuId>,
+    tray_solicita_abrir: Arc<AtomicBool>,
+    tray_solicita_salir: Arc<AtomicBool>,
+    cerrar_salir: bool,
 }
 
 impl ReclamaloApp {
@@ -235,6 +254,14 @@ impl ReclamaloApp {
         let mostrar_guia_steam = false;
         let logo_textura = cargar_textura(&ctx, "reclamalo-logo", LOGO_BYTES);
         let empty_radar_textura = cargar_textura(&ctx, "reclamalo-empty", EMPTY_RADAR_BYTES);
+        let icon_steam = cargar_textura(&ctx, "icon-steam", ICON_STEAM_BYTES);
+        let icon_epic = cargar_textura(&ctx, "icon-epic", ICON_EPIC_BYTES);
+        let icon_gog = cargar_textura(&ctx, "icon-gog", ICON_GOG_BYTES);
+
+        let tray_solicita_abrir = Arc::new(AtomicBool::new(false));
+        let tray_solicita_salir = Arc::new(AtomicBool::new(false));
+        let (tray_icon_opt, tray_abrir_id, tray_salir_id) =
+            crear_tray_icon(&ctx, &tray_solicita_abrir, &tray_solicita_salir);
 
         let mut app = Self {
             ctx,
@@ -244,6 +271,9 @@ impl ReclamaloApp {
             rx,
             logo_textura,
             empty_radar_textura,
+            icon_steam,
+            icon_epic,
+            icon_gog,
             seccion_activa: Seccion::Descubrir,
             filtro_historial: FiltroHistorial::Todos,
             ocupado: false,
@@ -265,6 +295,12 @@ impl ReclamaloApp {
             mostrar_guia_steam,
             guia_recien_abierta: false,
             guia_ventana_externa: false,
+            _tray_icon: tray_icon_opt,
+            tray_abrir_id,
+            tray_salir_id,
+            tray_solicita_abrir,
+            tray_solicita_salir,
+            cerrar_salir: false,
         };
 
         app.aplicar_tema_dinamico(&app.ctx.clone());
@@ -463,9 +499,28 @@ impl ReclamaloApp {
 
             if let Ok(mut storage) = Storage::open() {
                 let mut credenciales_steam = Storage::load_steam_credentials().ok();
-                let steam_owned: Option<OwnedLibrary> = match credenciales_steam.as_ref() {
-                    Some(creds) => claimer.fetch_owned_library(creds).await.ok(),
-                    None => None,
+                let mut steam_sesion_expirada = false;
+                if let Some(creds) = credenciales_steam.as_ref() {
+                    if matches!(claimer.verify_session(creds).await, Ok(false)) {
+                        steam_sesion_expirada = true;
+                        let _ = tx.send(EventoApp::SteamSesionExpirada);
+                        let _ = tx.send(EventoApp::Registro(
+                            "La sesión de Steam expiró. Vuelve a vincular tus cookies en Cuentas."
+                                .to_string(),
+                        ));
+                        let _ = notifier.send(
+                            "Sesión de Steam expirada",
+                            "Actualiza tus cookies en Reclamalo -> Cuentas para seguir reclamando automáticamente.",
+                        );
+                    }
+                }
+                let steam_owned: Option<OwnedLibrary> = if !steam_sesion_expirada {
+                    match credenciales_steam.as_ref() {
+                        Some(creds) => claimer.fetch_owned_library(creds).await.ok(),
+                        None => None,
+                    }
+                } else {
+                    None
                 };
 
                 for juego in juegos {
@@ -475,6 +530,9 @@ impl ReclamaloApp {
 
                     match juego.store {
                         Store::Steam => {
+                            if steam_sesion_expirada {
+                                continue;
+                            }
                             let Some(creds) = credenciales_steam.as_ref() else {
                                 let _ = tx.send(EventoApp::Registro(format!(
                                     "Steam ({}) pendiente: vincula tu cuenta en Cuentas.",
@@ -525,6 +583,7 @@ impl ReclamaloApp {
                                     )));
                                 }
                                 Err(e) => {
+                                    let es_expirada = matches!(e, LootRadarError::SteamAuthExpired);
                                     let _ = storage.upsert_record(crear_registro(
                                         &juego,
                                         ClaimStatus::Failed,
@@ -534,6 +593,14 @@ impl ReclamaloApp {
                                         "Error al reclamar {}: {e}",
                                         juego.title
                                     )));
+                                    if es_expirada && !steam_sesion_expirada {
+                                        steam_sesion_expirada = true;
+                                        let _ = tx.send(EventoApp::SteamSesionExpirada);
+                                        let _ = notifier.send(
+                                            "Sesión de Steam expirada",
+                                            "Actualiza tus cookies en Reclamalo -> Cuentas.",
+                                        );
+                                    }
                                     credenciales_steam = Storage::load_steam_credentials().ok();
                                 }
                             }
@@ -637,6 +704,57 @@ impl ReclamaloApp {
         }
     }
 
+    fn ocultar_juego(&mut self, juego: &FreeGame) {
+        if !self.config.ocultos.iter().any(|k| k == &juego.id) {
+            self.config.ocultos.push(juego.id.clone());
+            let _ = Storage::save_config(&self.config);
+        }
+        if !self.juego_ya_reclamado(&juego.id) {
+            if let Ok(mut storage) = Storage::open() {
+                let _ = storage.upsert_record(crear_registro(
+                    juego,
+                    ClaimStatus::Ignored,
+                    Some("Ocultado por el usuario".to_string()),
+                ));
+                self.historial = cargar_historial();
+            }
+        }
+    }
+
+    fn ocultar_reclamados(&mut self) {
+        let mut changed = false;
+        let ids: Vec<String> = self
+            .juegos_activos
+            .iter()
+            .filter(|j| self.juego_ya_reclamado(&j.id))
+            .map(|j| j.id.clone())
+            .collect();
+        for id in ids {
+            if !self.config.ocultos.iter().any(|k| k == &id) {
+                self.config.ocultos.push(id);
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = Storage::save_config(&self.config);
+            self.agregar_registro("Juegos reclamados ocultados de Descubrir.");
+        }
+    }
+
+    fn limpiar_historial_completo(&mut self) {
+        if let Ok(mut storage) = Storage::open() {
+            if storage.clear_history().is_ok() {
+                self.historial.clear();
+            }
+        }
+        if !self.config.ocultos.is_empty() {
+            self.config.ocultos.clear();
+            let _ = Storage::save_config(&self.config);
+        }
+        self.agregar_registro("Historial y lista de ocultos limpiados.");
+        self.estado_texto = "Historial limpiado".to_string();
+    }
+
     fn juego_ya_reclamado(&self, id: &str) -> bool {
         self.historial.iter().any(|r| {
             r.key == id
@@ -716,6 +834,15 @@ impl ReclamaloApp {
                         self.mensaje_steam = Some((false, format!("Error: {e}")));
                     }
                 },
+                EventoApp::SteamSesionExpirada => {
+                    self.steam_conectado = false;
+                    self.mensaje_steam = Some((
+                        false,
+                        "Tu sesión de Steam expiró. Vuelve a pegar sessionid y steamLoginSecure."
+                            .to_string(),
+                    ));
+                    self.estado_texto = "Sesión de Steam expirada".to_string();
+                }
             }
         }
     }
@@ -755,6 +882,92 @@ impl ReclamaloApp {
     fn status_line_update(&mut self, texto: String) {
         self.estado_texto = texto;
     }
+
+    fn procesar_tray(&mut self, ctx: &egui::Context) {
+        if self.tray_solicita_abrir.swap(false, Ordering::SeqCst) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        if self.tray_solicita_salir.swap(false, Ordering::SeqCst) {
+            self.cerrar_salir = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        let _ = (&self.tray_abrir_id, &self.tray_salir_id);
+    }
+}
+
+fn crear_tray_icon(
+    ctx: &egui::Context,
+    solicita_abrir: &Arc<AtomicBool>,
+    solicita_salir: &Arc<AtomicBool>,
+) -> (Option<TrayIcon>, Option<MenuId>, Option<MenuId>) {
+    let menu = Menu::new();
+    let item_abrir = MenuItem::new("Abrir Reclamalo", true, None);
+    let item_salir = MenuItem::new("Salir", true, None);
+    let abrir_id = item_abrir.id().clone();
+    let salir_id = item_salir.id().clone();
+    let _ = menu.append(&item_abrir);
+    let _ = menu.append(&item_salir);
+
+    let icon = image::load_from_memory(LOGO_BYTES)
+        .ok()
+        .and_then(|img| {
+            let rgba = img.into_rgba8();
+            let (w, h) = rgba.dimensions();
+            tray_icon::Icon::from_rgba(rgba.into_raw(), w, h).ok()
+        });
+
+    let mut builder = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_tooltip("Reclamalo - Juegos gratis");
+    if let Some(ic) = icon {
+        builder = builder.with_icon(ic);
+    }
+
+    let Ok(tray) = builder.build() else {
+        return (None, None, None);
+    };
+
+    let ctx_clone = ctx.clone();
+    let abrir_flag = Arc::clone(solicita_abrir);
+    let salir_flag = Arc::clone(solicita_salir);
+    let abrir_id_clone = abrir_id.clone();
+    let salir_id_clone = salir_id.clone();
+
+    std::thread::spawn(move || loop {
+        let mut wake = false;
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                ev,
+                TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    ..
+                } | TrayIconEvent::DoubleClick {
+                    button: MouseButton::Left,
+                    ..
+                }
+            ) {
+                abrir_flag.store(true, Ordering::SeqCst);
+                wake = true;
+            }
+        }
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            if ev.id == abrir_id_clone {
+                abrir_flag.store(true, Ordering::SeqCst);
+                wake = true;
+            } else if ev.id == salir_id_clone {
+                salir_flag.store(true, Ordering::SeqCst);
+                wake = true;
+            }
+        }
+        if wake {
+            ctx_clone.request_repaint();
+        }
+        std::thread::sleep(Duration::from_millis(120));
+    });
+
+    (Some(tray), Some(abrir_id), Some(salir_id))
 }
 
 fn target_secs_left(objetivo: Instant, ahora: Instant) -> u64 {
@@ -763,6 +976,12 @@ fn target_secs_left(objetivo: Instant, ahora: Instant) -> u64 {
 
 impl eframe::App for ReclamaloApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.procesar_tray(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.cerrar_salir {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            return;
+        }
         self.procesar_eventos();
         self.actualizar_modo_automatico();
         let tema = tema_desde_config(&self.config);
@@ -925,20 +1144,42 @@ impl eframe::App for ReclamaloApp {
 
 impl ReclamaloApp {
     fn dibujar_descubrir(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Disponibles ahora")
-                .size(20.0)
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.label(
-            RichText::new("Ofertas temporales al 100% de descuento que quedan en tu cuenta para siempre.")
-                .size(13.0)
-                .color(TEXT_MUTED),
-        );
+        let tema = tema_desde_config(&self.config);
+
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    RichText::new("Disponibles ahora")
+                        .size(20.0)
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("Ofertas temporales al 100% de descuento que quedan en tu cuenta para siempre.")
+                        .size(13.0)
+                        .color(TEXT_MUTED),
+                );
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hay_reclamados = self
+                    .juegos_activos
+                    .iter()
+                    .any(|j| self.juego_ya_reclamado(&j.id) && !self.config.ocultos.contains(&j.id));
+                if hay_reclamados && ui.button("Ocultar reclamados").clicked() {
+                    self.ocultar_reclamados();
+                }
+            });
+        });
         ui.add_space(12.0);
 
-        if self.juegos_activos.is_empty() {
+        let visibles: Vec<FreeGame> = self
+            .juegos_activos
+            .iter()
+            .filter(|j| !self.config.ocultos.contains(&j.id))
+            .cloned()
+            .collect();
+
+        if visibles.is_empty() {
             tarjeta(ui, |ui| {
                 ui.vertical_centered(|ui| {
                     ui.add_space(10.0);
@@ -950,13 +1191,13 @@ impl ReclamaloApp {
                         ui.add_space(8.0);
                     }
                     ui.label(
-                        RichText::new("No hay juegos gratis activos en este momento")
+                        RichText::new("No hay juegos gratis activos visibles en este momento")
                             .size(15.0)
                             .strong()
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("Cuando aparezca uno en Steam o Epic Games, lo verás aquí.")
+                        RichText::new("Cuando aparezca uno en Steam, Epic Games o GOG, lo verás aquí.")
                             .size(12.5)
                             .color(TEXT_MUTED),
                     );
@@ -964,58 +1205,120 @@ impl ReclamaloApp {
                 });
             });
         } else {
-            let juegos = self.juegos_activos.clone();
             let mut a_marcar: Option<FreeGame> = None;
+            let mut a_ocultar: Option<FreeGame> = None;
 
-            for juego in &juegos {
+            for juego in &visibles {
                 let ya_reclamado = self.juego_ya_reclamado(&juego.id);
                 tarjeta(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let color_tienda = match juego.store {
-                            Store::Epic => ACCENT_EPIC,
-                            Store::Steam => ACCENT_STEAM,
-                            Store::Gog => ACCENT_GOG,
+                        // Logo fijo de la plataforma (alineado y centrado)
+                        let icono_opt = match juego.store {
+                            Store::Steam => self.icon_steam.as_ref(),
+                            Store::Epic => self.icon_epic.as_ref(),
+                            Store::Gog => self.icon_gog.as_ref(),
                         };
-                        etiqueta_sutil(ui, &juego.store.to_string(), color_tienda);
-                        ui.vertical(|ui| {
-                            ui.label(
-                                RichText::new(&juego.title)
-                                    .size(15.0)
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
+                        if let Some(tex) = icono_opt {
+                            ui.add(
+                                egui::Image::new((tex.id(), Vec2::splat(36.0)))
+                                    .rounding(Rounding::same(8.0)),
                             );
-                            let mut sub = String::new();
+                        } else {
+                            let color_tienda = match juego.store {
+                                Store::Epic => ACCENT_EPIC,
+                                Store::Steam => ACCENT_STEAM,
+                                Store::Gog => ACCENT_GOG,
+                            };
+                            etiqueta_sutil(ui, &juego.store.to_string(), color_tienda);
+                        }
+                        ui.add_space(6.0);
+
+                        // Título, insignia DLC y subtítulo
+                        ui.vertical(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&juego.title)
+                                        .size(14.5)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                if juego.is_dlc {
+                                    etiqueta_sutil(ui, "DLC", STATUS_WARN);
+                                }
+                            });
+                            let mut partes = vec![juego.store.to_string()];
+                            if juego.is_dlc {
+                                partes.push("Requiere juego base".to_string());
+                            }
                             if let Some(orig) = &juego.original_price {
-                                sub.push_str(&format!("Precio normal {orig}"));
+                                partes.push(format!("Antes {orig}"));
                             }
                             if let Some(fin) = juego.ends_at {
-                                if !sub.is_empty() {
-                                    sub.push_str("  ·  ");
-                                }
-                                sub.push_str(&format!("Hasta {}", formatear_fecha(fin)));
+                                partes.push(format!("Hasta {}", formatear_fecha(fin)));
                             }
-                            if !sub.is_empty() {
-                                ui.label(RichText::new(sub).size(12.0).color(TEXT_MUTED));
-                            }
+                            ui.label(RichText::new(partes.join("  ·  ")).size(12.0).color(TEXT_MUTED));
                         });
 
+                        // Columnas de acción alineadas verticalmente a la derecha
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.hyperlink_to("Abrir web", &juego.url);
+                            if ui
+                                .add_sized(
+                                    [28.0, 28.0],
+                                    egui::Button::new(RichText::new("✕").size(12.0).color(TEXT_MUTED)),
+                                )
+                                .on_hover_text("Ocultar de Disponibles ahora")
+                                .clicked()
+                            {
+                                a_ocultar = Some(juego.clone());
+                            }
+
+                            if ui
+                                .add_sized(
+                                    [82.0, 28.0],
+                                    egui::Button::new(RichText::new("Abrir web").size(12.5)),
+                                )
+                                .clicked()
+                            {
+                                abrir_url_sin_consola(&juego.url);
+                            }
+
                             if let Some(uri) = url_app_nativa(juego) {
-                                if ui.button("Abrir en app").clicked() {
+                                if ui
+                                    .add_sized(
+                                        [98.0, 28.0],
+                                        egui::Button::new(RichText::new("Abrir en app").size(12.5)),
+                                    )
+                                    .clicked()
+                                {
                                     abrir_url_sin_consola(&uri);
                                 }
+                            } else {
+                                // Espacio reservado para alinear la columna de estado con Steam/Epic
+                                ui.add_space(98.0 + ui.spacing().item_spacing.x);
                             }
+
                             if ya_reclamado {
-                                etiqueta_sutil(ui, "Reclamado", STATUS_OK);
+                                ui.add_sized(
+                                    [108.0, 28.0],
+                                    egui::Button::new(
+                                        RichText::new("Reclamado")
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::BLACK),
+                                    )
+                                    .fill(STATUS_OK)
+                                    .sense(egui::Sense::hover()),
+                                );
                             } else if ui
-                                .add(
+                                .add_sized(
+                                    [108.0, 28.0],
                                     egui::Button::new(
                                         RichText::new("Ya lo reclamé")
-                                            .color(Color32::BLACK)
-                                            .strong(),
+                                            .size(12.5)
+                                            .strong()
+                                            .color(Color32::BLACK),
                                     )
-                                    .fill(tema_desde_config(&self.config).acento),
+                                    .fill(tema.acento),
                                 )
                                 .clicked()
                             {
@@ -1029,6 +1332,9 @@ impl ReclamaloApp {
 
             if let Some(juego) = a_marcar {
                 self.marcar_como_reclamado(&juego);
+            }
+            if let Some(juego) = a_ocultar {
+                self.ocultar_juego(&juego);
             }
         }
 
@@ -1084,6 +1390,10 @@ impl ReclamaloApp {
                     .color(TEXT_PRIMARY),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.historial.is_empty() && ui.button("Limpiar todo").clicked() {
+                    self.limpiar_historial_completo();
+                }
+                ui.add_space(6.0);
                 ui.selectable_value(&mut self.filtro_historial, FiltroHistorial::Gog, "GOG");
                 ui.selectable_value(&mut self.filtro_historial, FiltroHistorial::Epic, "Epic Games");
                 ui.selectable_value(&mut self.filtro_historial, FiltroHistorial::Steam, "Steam");
@@ -1122,10 +1432,13 @@ impl ReclamaloApp {
                         ClaimStatus::AlreadyOwned => ACCENT_STEAM,
                         ClaimStatus::ManualActionRequired => STATUS_WARN,
                         ClaimStatus::Failed => STATUS_ERR,
-                        ClaimStatus::Detected => TEXT_MUTED,
+                        ClaimStatus::Detected | ClaimStatus::Ignored => TEXT_MUTED,
                     };
                     etiqueta_sutil(ui, &rec.status.to_string(), color_estado);
                     ui.label(RichText::new(&rec.title).strong().color(TEXT_PRIMARY));
+                    if rec.is_dlc {
+                        etiqueta_sutil(ui, "DLC", STATUS_WARN);
+                    }
                     ui.label(
                         RichText::new(rec.store.to_string())
                             .size(12.0)
@@ -1858,6 +2171,7 @@ fn crear_registro(game: &FreeGame, status: ClaimStatus, notes: Option<String>) -
         title: game.title.clone(),
         url: game.url.clone(),
         status,
+        is_dlc: game.is_dlc,
         updated_at: Utc::now(),
         notes,
     }

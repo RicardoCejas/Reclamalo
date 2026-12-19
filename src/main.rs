@@ -363,6 +363,7 @@ fn build_record(game: &FreeGame, status: ClaimStatus, notes: Option<String>) -> 
         title: game.title.clone(),
         url: game.url.clone(),
         status,
+        is_dlc: game.is_dlc,
         updated_at: Utc::now(),
         notes,
     }
